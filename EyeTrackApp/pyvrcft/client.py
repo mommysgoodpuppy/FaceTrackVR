@@ -239,16 +239,30 @@ class VRCFTClient:
             self.set_bool("ExpressionTrackingActive", data.expression_tracking_active)
             self.set_bool("LipTrackingActive", data.expression_tracking_active)
 
+    def _avatar_uses_native_face_locked(self) -> bool:
+        """Whether VRChat confirmed native face tracking for this avatar (caller holds lock)."""
+        return bool(
+            self.native_face
+            and self.avatar is not None
+            and self.avatar.native_face is True
+        )
+
     def native_face_relevant(self) -> bool:
         """Whether VRChat's native face tracking should be driven.
 
-        Avatars that declare VRCFT parameters (v2 or legacy v1) in their OSC
-        config keep receiving those, like VRCFT; everything else, including
-        an avatar that has not been resolved yet, gets the native blob. VRChat
-        ignores it on avatars without native face tracking set up."""
+        When VRChat reports ``/avatar/avatarfullfacetracking`` via OSCQuery or
+        OSC, trust that flag directly: native-FT avatars often expose bare local
+        animator parameters (e.g. ``JawOpen``, ``MouthX``) driven by VRChat's
+        native FT behaviors that would otherwise collide with legacy VRCFT v1
+        names. When that flag is unavailable (disk fallback or before
+        resolution), fall back to sending the native blob whenever no VRCFT
+        parameters matched.
+        """
         if not self.native_face:
             return False
         with self._lock:
+            if self.avatar is not None and self.avatar.native_face is not None:
+                return self.avatar.native_face
             return not any(self._slots.values())
 
     def update_native_face(self, data: UnifiedTrackingData, pupil: float = 0.5) -> None:
@@ -386,23 +400,17 @@ class VRCFTClient:
 
         with self._lock:
             self.avatar = info
-            self._slots.clear()
-            for name in self._values:
-                self._resolve_one(name)
-            self._bool_slots.clear()
-            for name in self._bool_values:
-                self._resolve_one_bool(name)
-            self._native_gaze_ok = native_gaze_relevant(info.parameters)
-            self._native_lids_ok = native_eyelids_relevant(info.parameters)
-            resolved = sum(1 for s in self._slots.values() if s)
+            resolved = self._rebuild_slots_locked()
+            use_native_face = self._avatar_uses_native_face_locked()
 
         logger.info(
-            "Avatar %s (%s): %d avatar params, %d/%d VRCFT params matched",
+            "Avatar %s (%s): %d avatar params, %d/%d VRCFT params matched%s",
             info.id or "?",
             info.name or "?",
             len(info.parameters),
             resolved,
             len(self._values),
+            " [native face]" if use_native_face else "",
         )
         if self.on_avatar_change:
             try:
@@ -412,9 +420,61 @@ class VRCFTClient:
         self._avatar_resolution_warning_logged = False
         return True
 
+    def _rebuild_slots_locked(self) -> int:
+        """Rebuild resolved parameter slots for the current avatar (caller holds lock)."""
+        use_native_face = self._avatar_uses_native_face_locked()
+        self._slots.clear()
+        for name in self._values:
+            self._resolve_one(name)
+        self._bool_slots.clear()
+        for name in self._bool_values:
+            self._resolve_one_bool(name)
+        if use_native_face:
+            # Native /tracking/face/v1 carries per-eye gaze, lids, squint, wide,
+            # and pupil keys; avoid overriding them with /tracking/eye/* (which
+            # collapses independent winks into EyesClosedAmount).
+            self._native_gaze_ok = False
+            self._native_lids_ok = False
+            self._direct.pop("/tracking/eye/LeftRightPitchYaw", None)
+            self._direct.pop("/tracking/eye/EyesClosedAmount", None)
+            # Ensure the first frame for this avatar is not suppressed by the
+            # previous avatar's deduplicated payload.
+            self._direct.pop(_native_face.ADDRESS, None)
+        else:
+            params = self.avatar.parameters if self.avatar is not None else ()
+            self._native_gaze_ok = native_gaze_relevant(params)
+            self._native_lids_ok = native_eyelids_relevant(params)
+            if not self._native_gaze_ok:
+                self._direct.pop("/tracking/eye/LeftRightPitchYaw", None)
+            if not self._native_lids_ok:
+                self._direct.pop("/tracking/eye/EyesClosedAmount", None)
+            if self.avatar is not None and self.avatar.native_face is False:
+                self._direct.pop(_native_face.ADDRESS, None)
+        return sum(1 for s in self._slots.values() if s)
+
+    def _set_avatar_native_face(self, enabled: bool) -> None:
+        with self._lock:
+            if self.avatar is None or self.avatar.native_face == enabled:
+                return
+            self.avatar.native_face = enabled
+            resolved = self._rebuild_slots_locked()
+            avatar_id = self.avatar.id or "?"
+            avatar_name = self.avatar.name or "?"
+            use_native_face = self._avatar_uses_native_face_locked()
+            total = len(self._values)
+        logger.info(
+            "Avatar %s (%s): avatarfullfacetracking=%s (%d/%d VRCFT params matched%s)",
+            avatar_id,
+            avatar_name,
+            enabled,
+            resolved,
+            total,
+            ", native face active" if use_native_face else "",
+        )
+
     def _resolve_one(self, name: str) -> None:
         """Build output slots for one logical param (caller holds the lock)."""
-        if self.avatar is not None:
+        if self.avatar is not None and not self._avatar_uses_native_face_locked():
             self._slots[name] = resolve_slots(
                 name, self.avatar.parameters, self.bool_threshold
             )
@@ -515,6 +575,12 @@ class VRCFTClient:
                     )
         if address == "/avatar/change" and args and isinstance(args[0], str):
             self._resolve_avatar(args[0])
+        elif (
+            address == "/avatar/avatarfullfacetracking"
+            and args
+            and isinstance(args[0], bool)
+        ):
+            self._set_avatar_native_face(args[0])
         elif address == "/vrcft/settings/forceRelevant" and args and isinstance(args[0], bool):
             self.force_relevant = args[0]
         if self.on_message:

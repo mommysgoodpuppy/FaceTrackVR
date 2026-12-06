@@ -29,6 +29,10 @@ class AvatarInfo:
     id: str = ""
     name: str = ""
     parameters: list = field(default_factory=list)
+    # Reported by VRChat's OSCQuery /avatar/avatarfullfacetracking (True when
+    # the avatar has native face tracking enabled with all tracking keys,
+    # False when it does not, None when unknown such as disk-config fallback).
+    native_face: bool | None = None
 
 
 _JSON_TYPE_MAP = {"Float": float, "Int": int, "Bool": bool, "String": str}
@@ -103,13 +107,23 @@ def fetch_avatar_oscquery(host: str, port: int, timeout: float = 3.0) -> AvatarI
         return None
 
     info = AvatarInfo()
-    change = tree.get("CONTENTS", {}).get("change", {})
+    contents = tree.get("CONTENTS", {})
+    change = contents.get("change", {})
     values = change.get("VALUE")
     if isinstance(values, list) and values and isinstance(values[0], str):
         info.id = values[0]
         info.name = load_avatar_name(info.id)
 
-    params_node = tree.get("CONTENTS", {}).get("parameters")
+    if not info.name:
+        name_values = contents.get("name", {}).get("VALUE")
+        if isinstance(name_values, list) and name_values and isinstance(name_values[0], str):
+            info.name = name_values[0]
+
+    ft_values = contents.get("avatarfullfacetracking", {}).get("VALUE")
+    if isinstance(ft_values, list) and ft_values and isinstance(ft_values[0], bool):
+        info.native_face = ft_values[0]
+
+    params_node = contents.get("parameters")
     if params_node:
         _walk_oscquery_node(params_node, info.parameters)
     return info
